@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>Chat P2P</title>
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600&display=swap" rel="stylesheet">
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+:root{color-scheme:dark;--bg:#12141c;--panel:#1b1e29;--line:#2b2f3f;--text:#e8eaf2;--muted:#8d93a8;--mine:#4c5fd5}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:15px/1.5 'Be Vietnam Pro',system-ui,sans-serif;height:100vh;height:100dvh;display:flex;justify-content:center}
+main{width:100%;max-width:720px;display:flex;flex-direction:column;background:var(--panel);min-height:0}
+header,footer{padding:12px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line)}
+footer{border-top:1px solid var(--line);flex-wrap:nowrap}
+.status{display:flex;align-items:center;gap:10px;flex:1 1 220px;font-weight:500}
+.dot{width:12px;height:12px;border-radius:50%;flex:none;background:#f5c242;box-shadow:0 0 0 4px #f5c24226}
+.dot.on{background:#3ecf6e;box-shadow:0 0 0 4px #3ecf6e26}
+.dot.off{background:#f05260;box-shadow:0 0 0 4px #f0526026}
+input,button{font:inherit;font-size:16px;color:inherit;border-radius:10px;border:1px solid var(--line);background:var(--bg);padding:9px 12px}
+button{cursor:pointer;background:var(--mine);border-color:var(--mine);font-weight:600}
+button:disabled,input:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid #9aa8ff;outline-offset:2px}
+#name{width:150px}
+#log{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+.msg{max-width:78%;align-self:flex-start}
+.msg.me{align-self:flex-end;text-align:right}
+.meta{font-size:12px;color:var(--muted);margin:0 4px 3px}
+.bubble{display:inline-block;text-align:left;background:var(--line);padding:9px 13px;border-radius:16px 16px 16px 4px;white-space:pre-wrap;overflow-wrap:anywhere}
+.me .bubble{background:var(--mine);border-radius:16px 16px 4px 16px}
+.sys{align-self:center;text-align:center;color:var(--muted);font-size:13px}
+#text{flex:1;min-width:0}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="status" aria-live="polite"><span id="dot" class="dot"></span><span id="state">Đang khởi tạo...</span></div>
+    <input id="name" placeholder="Ẩn danh" maxlength="30" aria-label="Tên hiển thị">
+    <button id="copy" hidden>Copy link phòng</button>
+    <button id="retry" hidden>Kết nối lại</button>
+  </header>
+  <div id="log" role="log"><p class="sys">Nhập tên của bạn ở ô phía trên. Tin nhắn không được lưu lại.</p></div>
+  <footer>
+    <input id="text" placeholder="Nhập tin nhắn..." maxlength="4000" autocomplete="off" disabled aria-label="Tin nhắn">
+    <button id="send" disabled>Gửi</button>
+  </footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const roomId = decodeURIComponent(location.hash.slice(1));
+const isHost = !roomId;
+let peer, conn = null, timer;
+
+try { $('name').value = localStorage.getItem('p2p-name') || ''; } catch {}
+$('name').oninput = () => { try { localStorage.setItem('p2p-name', $('name').value); } catch {} };
+const myName = () => $('name').value.trim() || 'Ẩn danh';
+
+function setState(cls, label) {
+  $('dot').className = 'dot ' + cls;
+  $('state').textContent = label;
+  const online = cls === 'on';
+  $('text').disabled = $('send').disabled = !online;
+  if (online) $('retry').hidden = true;
+}
+
+function add(el) {
+  $('log').append(el);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+const system = text => add(el('p', 'sys', text));
+function message(name, text, time, mine) {
+  const box = el('div', mine ? 'msg me' : 'msg');
+  const hhmm = new Date(time).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+  box.append(el('div', 'meta', name + ', ' + hhmm), el('div', 'bubble', text));
+  add(box);
+}
+
+function makeId() {
+  const pick = a => a[Math.floor(Math.random() * a.length)];
+  return [pick(['meo','cho','gau','cao','ho','tho','voi','soc']),
+          pick(['xanh','do','vang','tim','hong','nau','trang','den']),
+          Math.floor(100000 + Math.random() * 900000)].join('-');
+}
+
+function start() {
+  peer = isHost ? new Peer(makeId()) : new Peer();
+  peer.on('open', id => {
+    if (conn && conn.open) return;
+    if (isHost) {
+      $('copy').hidden = false;
+      $('copy').dataset.link = location.href.split('#')[0] + '#' + id;
+      setState('', 'Đang chờ người kia tham gia...');
+    } else connect();
+  });
+  peer.on('connection', c => {
+    if (!isHost || (conn && conn.open)) {
+      c.on('open', () => { c.send({ type: 'full' }); setTimeout(() => c.close(), 500); });
+      return;
+    }
+    bind(c);
+  });
+  peer.on('disconnected', () => setTimeout(() => {
+    if (!peer.destroyed && peer.disconnected) peer.reconnect();
+  }, 2000));
+  peer.on('error', err => {
+    if (err.type === 'unavailable-id') { peer.destroy(); return start(); }
+    if (conn && conn.open) return; // kênh P2P vẫn hoạt động
+    const msg = {
+      'peer-unavailable': 'Không tìm thấy phòng. Chủ phòng có thể đã đóng trang.',
+      'browser-incompatible': 'Trình duyệt không hỗ trợ WebRTC.',
+      'network': 'Không kết nối được máy chủ tín hiệu.'
+    }[err.type] || 'Lỗi kết nối: ' + err.type;
+    clearTimeout(timer);
+    setState('off', 'Mất kết nối');
+    system(msg);
+    $('retry').hidden = isHost;
+  });
+}
+
+function connect() {
+  setState('', 'Đang kết nối...');
+  $('retry').hidden = true;
+  bind(peer.connect(roomId, { reliable: true }));
+}
+
+function bind(c) {
+  conn = c;
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    if (c === conn && !c.open) lost(c, 'Kết nối quá lâu. Mạng của một trong hai bên có thể chặn P2P.');
+  }, 20000);
+  c.on('open', () => {
+    clearTimeout(timer);
+    setState('on', 'Đã kết nối P2P');
+    system('Đã kết nối. Bắt đầu trò chuyện nhé!');
+    $('text').focus();
+  });
+  c.on('data', d => {
+    if (c !== conn || !d) return;
+    if (d.type === 'msg') message(String(d.name), String(d.text), d.time, false);
+    if (d.type === 'bye') lost(c, 'Người kia đã rời phòng.');
+    if (d.type === 'full') lost(c, 'Phòng đã đủ 2 người.');
+  });
+  c.on('close', () => lost(c, 'Kết nối đã đóng.'));
+  c.on('error', () => lost(c, 'Kết nối gặp lỗi.'));
+  c.on('iceStateChanged', s => {
+    if (c !== conn) return;
+    if (s === 'disconnected') setState('', 'Đang kết nối lại...');
+    if ((s === 'connected' || s === 'completed') && c.open) setState('on', 'Đã kết nối P2P');
+    if (s === 'failed' || s === 'closed') lost(c, 'Mất kết nối với người kia.');
+  });
+}
+
+function lost(c, reason) {
+  if (c !== conn) return;
+  conn = null;
+  clearTimeout(timer);
+  c.close();
+  setState('off', 'Mất kết nối');
+  system(reason + (isHost ? ' Người kia có thể mở lại link để vào phòng.' : ''));
+  $('retry').hidden = isHost;
+}
+
+function send() {
+  const text = $('text').value.trim();
+  if (!text || !conn || !conn.open) return;
+  const data = { type: 'msg', name: myName(), text, time: Date.now() };
+  conn.send(data);
+  message(data.name, text, data.time, true);
+  $('text').value = '';
+  $('text').focus();
+}
+
+$('send').onclick = send;
+$('text').onkeydown = e => {
+  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); send(); }
+};
+$('copy').onclick = async () => {
+  const link = $('copy').dataset.link;
+  try {
+    await navigator.clipboard.writeText(link);
+    $('copy').textContent = 'Đã copy link';
+    setTimeout(() => $('copy').textContent = 'Copy link phòng', 1500);
+  } catch { prompt('Copy link này:', link); }
+};
+$('retry').onclick = () => {
+  if (peer.destroyed) { peer = null; start(); }
+  else if (peer.disconnected) peer.reconnect(); // sự kiện 'open' sẽ gọi connect()
+  else connect();
+};
+addEventListener('pagehide', () => {
+  if (conn && conn.open) conn.send({ type: 'bye' });
+  if (peer) peer.destroy();
+});
+addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+addEventListener('hashchange', () => location.reload());
+
+if (window.Peer) start();
+else { setState('off', 'Mất kết nối'); system('Không tải được PeerJS. Kiểm tra mạng rồi tải lại trang.'); }
+</script>
+</body>
+</html>
